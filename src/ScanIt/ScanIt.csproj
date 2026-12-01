@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ScanIt</AssemblyName>
+    <RootNamespace>ScanIt</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>ScanIt</Product>
+    <Description>Find printers on your network and scan documents from them.</Description>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <!-- lets the project build on Linux/macOS too (CI uses Windows) -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <!-- WIA is driven through late-bound COM (dynamic) -->
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+
+</Project>

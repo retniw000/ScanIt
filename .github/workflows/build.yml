@@ -1,0 +1,71 @@
+name: Build ScanIt
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = ([xml](Get-Content src/ScanIt/ScanIt.csproj)).Project.PropertyGroup.Version
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Publish single-file exe
+        shell: pwsh
+        run: |
+          dotnet publish src/ScanIt/ScanIt.csproj -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
+            -o publish 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScanIt-win-x64
+          path: publish/ScanIt.exe
+
+      # Publishes a GitHub Release the first time each <Version> from the .csproj is built on main.
+      - name: Create release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v${{ steps.ver.outputs.version }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists. Bump <Version> in ScanIt.csproj to publish a new one."
+            exit 0
+          }
+          gh release create $tag publish/ScanIt.exe --title "ScanIt $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Report build failure as an issue
+        if: failure() && github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $log = 'No build log.'
+          if (Test-Path build.log) {
+            $log = (Get-Content build.log | Select-String -Pattern ': error |: warning ' | Select-Object -First 60 | ForEach-Object { $_.Line }) -join "`n"
+          }
+          $run = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          $body = "Build failed for commit ${{ github.sha }}.`n`nRun: $run`n`n``````text`n$log`n``````"
+          gh issue create --title "Build failed (${{ github.sha }})" --body $body
