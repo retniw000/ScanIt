@@ -23,10 +23,12 @@ public sealed class WiaDevice(string deviceId, string name) : IScanDevice
 
     public string DeviceId { get; } = deviceId;
     public string DisplayName => $"[USB/Driver] {name}";
+    public string ShortName => name;
+    public string Kind => "USB / driver";
     public bool HasFlatbed => true;
     public bool HasFeeder => true; // WIA can't tell cheaply without waking the device; we report a clear error instead.
-    public IReadOnlyList<int> Resolutions { get; } = [100, 150, 200, 300, 600];
-    public override string ToString() => DisplayName;
+    public IReadOnlyList<int> Resolutions => EsclClient.StandardResolutions;
+    public override string ToString() => ShortName;
 
     public static Task<List<WiaDevice>> ListAsync() => Sta.Run(() =>
     {
@@ -80,12 +82,15 @@ public sealed class WiaDevice(string deviceId, string name) : IScanDevice
 
         // Intent first: it resets the other settings to the intent's defaults.
         TrySet(item.Properties, CurrentIntent, o.Color ? 1 : 2);
-        TrySet(item.Properties, XRes, o.Dpi);
-        TrySet(item.Properties, YRes, o.Dpi);
+        // Snap to the nearest resolution the driver accepts (not every scanner does 1200 dpi).
+        int dpi = SetNearest(item.Properties, XRes, Math.Min(o.Dpi, EsclClient.MaxDpi));
+        if (dpi <= 0) dpi = o.Dpi;
+        SetNearest(item.Properties, YRes, dpi);
+        if (dpi != o.Dpi) progress.Report($"This scanner doesn't support {o.Dpi} dpi, using {dpi} dpi.");
         TrySet(item.Properties, XStart, 0);
         TrySet(item.Properties, YStart, 0);
-        TrySet(item.Properties, XExtent, (int)(o.Paper.WidthIn * o.Dpi), clampToMax: true);
-        TrySet(item.Properties, YExtent, (int)(o.Paper.HeightIn * o.Dpi), clampToMax: true);
+        TrySet(item.Properties, XExtent, (int)(o.Paper.WidthIn * dpi), clampToMax: true);
+        TrySet(item.Properties, YExtent, (int)(o.Paper.HeightIn * dpi), clampToMax: true);
 
         var pages = new List<PageImage>();
         while (true)
@@ -113,7 +118,7 @@ public sealed class WiaDevice(string deviceId, string name) : IScanDevice
             try
             {
                 image.SaveFile(tmp);
-                pages.Add(ImageUtil.ToPage(File.ReadAllBytes(tmp), o.Dpi));
+                pages.Add(ImageUtil.ToPage(File.ReadAllBytes(tmp), dpi));
             }
             finally
             {
@@ -158,6 +163,40 @@ public sealed class WiaDevice(string deviceId, string name) : IScanDevice
         }
         catch { }
         return false;
+    }
+
+    /// <summary>Sets a property to the allowed value closest to <paramref name="wanted"/>. Returns the value set, or -1.</summary>
+    static int SetNearest(dynamic properties, int id, int wanted)
+    {
+        try
+        {
+            foreach (dynamic p in properties)
+            {
+                if ((int)p.PropertyID != id) continue;
+                int v = wanted;
+                try
+                {
+                    int subType = (int)p.SubType; // 1 = range, 2 = list
+                    if (subType == 2)
+                    {
+                        var allowed = new List<int>();
+                        foreach (object x in p.SubTypeValues) allowed.Add(Convert.ToInt32(x));
+                        if (allowed.Count > 0)
+                            v = allowed.OrderBy(a => Math.Abs(a - wanted)).ThenByDescending(a => a).First();
+                    }
+                    else if (subType == 1)
+                    {
+                        int min = (int)p.SubTypeMin, max = (int)p.SubTypeMax;
+                        if (max >= min) v = Math.Clamp(wanted, min, max);
+                    }
+                }
+                catch { /* no subtype info, try the value as-is */ }
+                p.Value = v;
+                return v;
+            }
+        }
+        catch { }
+        return -1;
     }
 
     static string Describe(COMException ex) => (uint)ex.HResult switch

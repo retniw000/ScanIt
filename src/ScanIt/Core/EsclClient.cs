@@ -19,7 +19,7 @@ public static class EsclClient
         SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true },
     })
     {
-        Timeout = TimeSpan.FromMinutes(5),
+        Timeout = TimeSpan.FromMinutes(20), // 1200 dpi colour pages can take a long time
     };
 
     /// <summary>Base URLs where printers commonly expose eSCL. Port can be overridden for testing.</summary>
@@ -84,15 +84,37 @@ public static class EsclClient
             HasPlaten = platen != null,
             HasAdf = adf != null,
             UsesDocumentFormatExt = D(doc, "DocumentFormatExt").Any(),
-            Resolutions = D(doc, "XResolution")
-                .Select(e => int.TryParse(e.Value.Trim(), out var v) ? v : 0)
-                .Where(v => v > 0).Distinct().Order().ToList(),
+            Resolutions = ParseResolutions(doc),
             ColorModes = D(doc, "ColorMode").Select(e => e.Value.Trim()).Where(s => s.Length > 0).Distinct().ToList(),
             PlatenMaxWidth = FirstInt(platen, "MaxWidth"),
             PlatenMaxHeight = FirstInt(platen, "MaxHeight"),
             AdfMaxWidth = FirstInt(adf, "MaxWidth"),
             AdfMaxHeight = FirstInt(adf, "MaxHeight"),
         };
+    }
+
+    /// <summary>Standard resolutions offered in the UI. The app caps scanning at 1200 dpi.</summary>
+    public static readonly int[] StandardResolutions = [75, 100, 150, 200, 300, 600, 1200];
+    public const int MaxDpi = 1200;
+
+    static List<int> ParseResolutions(XDocument doc)
+    {
+        // Discrete values (most scanners)
+        var set = new SortedSet<int>(D(doc, "DiscreteResolution")
+            .SelectMany(r => D(r, "XResolution"))
+            .Select(e => int.TryParse(e.Value.Trim(), out var v) ? v : 0)
+            .Where(v => v > 0));
+
+        // Ranges (some Canon/Epson models): offer the standard values that fall inside
+        foreach (var range in D(doc, "XResolutionRange"))
+        {
+            int min = FirstInt(range, "Min"), max = FirstInt(range, "Max");
+            if (max <= 0) continue;
+            foreach (var v in StandardResolutions)
+                if (v >= min && v <= max) set.Add(v);
+        }
+        set.RemoveWhere(v => v > MaxDpi);
+        return set.ToList();
     }
 
     public static int PickResolution(EsclCapabilities caps, int wanted) =>
@@ -198,7 +220,7 @@ public static class EsclClient
     static async Task<byte[]?> NextDocumentAsync(Uri jobUri, CancellationToken ct)
     {
         var next = new Uri(jobUri.ToString().TrimEnd('/') + "/NextDocument");
-        for (int attempt = 0; attempt < 120; attempt++)
+        for (int attempt = 0; attempt < 600; attempt++)
         {
             using var resp = await Http.GetAsync(next, ct);
             switch (resp.StatusCode)
