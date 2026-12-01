@@ -1,301 +1,426 @@
 using System.Diagnostics;
-using System.Drawing.Imaging;
 using System.Net;
 using ScanIt.Core;
 using ScanIt.Scanning;
+using ScanIt.UI;
 
 namespace ScanIt;
 
 public sealed class MainForm : Form
 {
-    static readonly int[] PrinterColumnWidths = [130, 180, 260, 130, 120];
+    enum StatusKind { Info, Busy, Success, Error }
 
-    // ---- Find printers tab ----
-    readonly Button btnDiscover = new() { Text = "Search network", AutoSize = true };
-    readonly Button btnStopDiscover = new() { Text = "Stop", AutoSize = true, Enabled = false };
-    readonly TextBox txtIp = new() { PlaceholderText = "e.g. 192.168.1.50", Width = 150 };
-    readonly Button btnAddIp = new() { Text = "Add by IP", AutoSize = true };
-    readonly Button btnUsePrinter = new() { Text = "Scan from selected  →", AutoSize = true, Enabled = false };
-    readonly ProgressBar discoverProgress = new() { Width = 220, Height = 22 };
-    readonly Label lblDiscover = new() { AutoSize = true, Text = "Click \"Search network\" to find printers on your Wi-Fi/LAN." };
-    readonly ListView lvPrinters = new()
+    readonly AppSettings settings = AppSettings.Load();
+
+    // ---- shell ----
+    readonly Panel sidebar = new() { Dock = DockStyle.Left, Width = 224, BackColor = Theme.Sidebar, Padding = new Padding(16, 18, 16, 16) };
+    readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = Theme.Window, Padding = new Padding(28, 22, 28, 18) };
+    readonly NavButton navScan = new(Theme.Glyphs.Scan, "Scan");
+    readonly NavButton navPrinters = new(Theme.Glyphs.Print, "Printers");
+    readonly NavButton navSettings = new(Theme.Glyphs.Settings, "Settings");
+    readonly Panel pageScan = new() { Dock = DockStyle.Fill, BackColor = Theme.Window };
+    readonly Panel pagePrinters = new() { Dock = DockStyle.Fill, BackColor = Theme.Window };
+    readonly Panel pageSettings = new() { Dock = DockStyle.Fill, BackColor = Theme.Window };
+
+    // ---- status bar ----
+    readonly SlimProgress statusProgress = new() { Dock = DockStyle.Top, Height = 2 };
+    readonly Label statusGlyph = Theme.MakeLabel(Theme.Glyphs.Info, Theme.Icon(10f), Theme.SubText, Theme.Sidebar);
+    readonly Label statusText = Theme.MakeLabel("Ready", Theme.Small, Theme.SubText, Theme.Sidebar);
+    readonly LinkLabel statusLink = new()
     {
-        Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false, GridLines = true,
+        Text = "Show in folder", AutoSize = true, Font = Theme.Small, BackColor = Theme.Sidebar, Visible = false,
+        LinkColor = Theme.Accent, ActiveLinkColor = Theme.AccentHover, VisitedLinkColor = Theme.Accent,
+        LinkBehavior = LinkBehavior.HoverUnderline, Margin = new Padding(12, 0, 0, 0),
+    };
+    string? statusPath;
+
+    // ---- scan page ----
+    readonly SelectBox cboDevice = new() { Dock = DockStyle.Fill, Placeholder = "No scanners found", Margin = new Padding(0) };
+    readonly ModernButton btnRefresh = new() { Glyph = Theme.Glyphs.Refresh, Size = new Size(36, 36), Kind = ButtonKind.Secondary, Margin = new Padding(8, 0, 0, 0) };
+    readonly Label lblDeviceKind = Theme.MakeLabel("", Theme.Small, Theme.SubText, Theme.Surface);
+    readonly Segmented segSource = new() { Dock = DockStyle.Top };
+    readonly Segmented segColor = new() { Dock = DockStyle.Top };
+    readonly SelectBox cboDpi = new() { Dock = DockStyle.Top, Formatter = o => $"{o} dpi" };
+    readonly SelectBox cboPaper = new() { Dock = DockStyle.Top };
+    readonly ToggleSwitch tglAutoSave = new();
+    readonly Label lblAutoSavePath = Theme.MakeLabel("", Theme.Small, Theme.SubText, Theme.Surface, autoSize: false);
+    readonly ModernButton btnScan = new() { Text = "Scan", Glyph = Theme.Glyphs.Scan, Kind = ButtonKind.Primary, Dock = DockStyle.Top, Height = 46 };
+    readonly PreviewCanvas preview = new() { Dock = DockStyle.Fill };
+    readonly Label lblPageInfo = Theme.MakeLabel("No pages", Theme.Small, Theme.SubText, Theme.Surface);
+    readonly ModernButton btnSaveAs = new() { Text = "Save as…", Glyph = Theme.Glyphs.SaveAs, Kind = ButtonKind.Ghost };
+    readonly ModernButton btnOpenFolder = new() { Text = "Open folder", Glyph = Theme.Glyphs.Folder, Kind = ButtonKind.Ghost };
+    readonly ModernButton btnClear = new() { Text = "Clear", Glyph = Theme.Glyphs.Delete, Kind = ButtonKind.Ghost };
+    readonly FlowLayoutPanel tray = new()
+    {
+        Dock = DockStyle.Bottom, Height = 150, BackColor = Theme.Surface, WrapContents = false, AutoScroll = true,
+        FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(2, 10, 2, 0),
     };
 
-    // ---- Scan tab ----
-    readonly ComboBox cboDevice = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-    readonly Button btnRefresh = new() { Text = "Refresh scanners", AutoSize = true };
-    readonly ComboBox cboSource = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-    readonly ComboBox cboColor = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-    readonly ComboBox cboDpi = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-    readonly ComboBox cboPaper = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-    readonly Button btnScan = new() { Text = "Scan", Width = 145, Height = 36 };
-    readonly Button btnCancelScan = new() { Text = "Cancel", Width = 145, Height = 36, Enabled = false };
-    readonly ListBox lstPages = new() { Width = 300, Height = 150, IntegralHeight = false };
-    readonly Button btnRemovePage = new() { Text = "Remove page", Width = 145 };
-    readonly Button btnClearPages = new() { Text = "Clear all", Width = 145 };
-    readonly Button btnSave = new() { Text = "Save…", Width = 300, Height = 36 };
-    readonly Label lblScan = new() { AutoSize = true, MaximumSize = new Size(300, 0), Text = "Ready." };
-    readonly PictureBox preview = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.FromArgb(64, 64, 64) };
+    // ---- printers page ----
+    readonly ModernButton btnDiscover = new() { Text = "Search network", Glyph = Theme.Glyphs.Search, Kind = ButtonKind.Primary };
+    readonly ModernTextBox txtIp = new() { Width = 230, Margin = new Padding(16, 0, 8, 0) };
+    readonly ModernButton btnAddIp = new() { Text = "Add", Glyph = Theme.Glyphs.Add, Kind = ButtonKind.Secondary };
+    readonly SlimProgress discoverProgress = new() { Dock = DockStyle.Top, Height = 3, Visible = false };
+    readonly Label lblDiscover = Theme.MakeLabel("Search your Wi-Fi/LAN for printers, or add one by its IP address.", Theme.Body, Theme.SubText, Theme.Window, autoSize: false);
+    readonly FlowLayoutPanel printerList = new()
+    {
+        Dock = DockStyle.Fill, BackColor = Theme.Window, WrapContents = false, AutoScroll = true,
+        FlowDirection = FlowDirection.TopDown, Padding = new Padding(0, 4, 0, 0),
+    };
+    readonly Label lblNoPrinters = Theme.MakeLabel("No printers yet.\nClick \"Search network\" to look for printers on your network.",
+        Theme.Body, Theme.SubText, Theme.Window, autoSize: false);
 
-    readonly TabControl tabs = new() { Dock = DockStyle.Fill };
-    readonly TabPage tabFind = new("1. Find printers");
-    readonly TabPage tabScan = new("2. Scan");
+    // ---- settings page ----
+    readonly ToggleSwitch tglAutoSave2 = new();
+    readonly ModernTextBox txtFolder = new() { Dock = DockStyle.Fill, Margin = new Padding(0) };
+    readonly ModernButton btnBrowse = new() { Text = "Browse…", Kind = ButtonKind.Secondary, Margin = new Padding(8, 0, 0, 0) };
+    readonly ModernButton btnOpenFolder2 = new() { Text = "Open", Glyph = Theme.Glyphs.Folder, Kind = ButtonKind.Ghost, Margin = new Padding(4, 0, 0, 0) };
+    readonly Segmented segFormat = new() { Width = 300 };
+    readonly Label lblFormatHint = Theme.MakeLabel("", Theme.Small, Theme.SubText, Theme.Surface);
+    readonly Label lblNamePreview = Theme.MakeLabel("", Theme.Small, Theme.SubText, Theme.Surface);
 
+    // ---- state ----
     readonly List<PrinterInfo> printers = new();
     readonly List<PageImage> pages = new();
+    readonly List<ThumbTile> tiles = new();
+    int selectedPage = -1;
+    int previewVersion;
     CancellationTokenSource? discoverCts, scanCts;
-    bool discovering;
+    bool updatingUi;
 
     public MainForm()
     {
-        Text = "ScanIt — printer finder & scanner";
-        Width = 1000;
-        Height = 680;
-        MinimumSize = new Size(820, 560);
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Text = "ScanIt";
+        Size = new Size(1220, 800);
+        MinimumSize = new Size(1000, 660);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Segoe UI", 9.5f);
+        BackColor = Theme.Window;
+        ForeColor = Theme.Text;
+        Font = Theme.Body;
 
-        BuildFindTab();
-        BuildScanTab();
-        tabs.TabPages.Add(tabFind);
-        tabs.TabPages.Add(tabScan);
-        Controls.Add(tabs);
+        SuspendLayout();
+        BuildScanPage();
+        BuildPrintersPage();
+        BuildSettingsPage();
+        content.Controls.Add(pageScan);
+        content.Controls.Add(pagePrinters);
+        content.Controls.Add(pageSettings);
+        Controls.Add(content);
+        Controls.Add(BuildStatusBar());
+        Controls.Add(BuildSidebar());
+        ResumeLayout(true);
 
-        foreach (var paper in PaperSize.All) cboPaper.Items.Add(paper);
-        cboPaper.SelectedIndex = 0;
-        cboColor.Items.AddRange(["Color", "Grayscale"]);
-        cboColor.SelectedIndex = 0;
+        ShowPage(pageScan);
+        ApplySettingsToUi();
+        UpdatePageUi();
 
-        Shown += async (_, _) => await RefreshDevicesAsync();
-        FormClosing += (_, _) => { discoverCts?.Cancel(); scanCts?.Cancel(); };
-        UpdatePageButtons();
-    }
-
-    // =====================================================================
-    //  Layout
-    // =====================================================================
-
-    void BuildFindTab()
-    {
-        var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8), WrapContents = true };
-        top.Controls.AddRange([btnDiscover, btnStopDiscover, discoverProgress, Spacer(), txtIp, btnAddIp, Spacer(), btnUsePrinter]);
-
-        var status = new Panel { Dock = DockStyle.Bottom, Height = 30, Padding = new Padding(10, 6, 10, 0) };
-        status.Controls.Add(lblDiscover);
-
-        string[] headers = ["IP address", "Name", "Model", "Printer ports", "Network scan"];
-        for (int i = 0; i < headers.Length; i++) lvPrinters.Columns.Add(headers[i], PrinterColumnWidths[i]);
-
-        tabFind.Controls.Add(lvPrinters);
-        tabFind.Controls.Add(status);
-        tabFind.Controls.Add(top);
-
-        btnDiscover.Click += async (_, _) => await DiscoverAsync();
-        btnStopDiscover.Click += (_, _) => discoverCts?.Cancel();
-        btnAddIp.Click += async (_, _) => await AddByIpAsync();
-        txtIp.KeyDown += async (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; await AddByIpAsync(); } };
-        lvPrinters.SelectedIndexChanged += (_, _) => btnUsePrinter.Enabled = lvPrinters.SelectedItems.Count == 1;
-        lvPrinters.DoubleClick += (_, _) => UseSelectedPrinter();
-        btnUsePrinter.Click += (_, _) => UseSelectedPrinter();
-    }
-
-    void BuildScanTab()
-    {
-        var left = new FlowLayoutPanel
+        Shown += async (_, _) =>
         {
-            Dock = DockStyle.Left, Width = 330, FlowDirection = FlowDirection.TopDown, WrapContents = false,
-            AutoScroll = true, Padding = new Padding(10),
+            await ReconnectSavedPrintersAsync();
+            await RefreshDevicesAsync();
+        };
+        FormClosing += (_, _) =>
+        {
+            discoverCts?.Cancel();
+            scanCts?.Cancel();
+            settings.Save();
+        };
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Theme.StyleWindow(Handle);
+    }
+
+    T Scaled<T>(T control) where T : Control
+    {
+        float s = DeviceDpi / 96f;
+        if (Math.Abs(s - 1f) > 0.01f) control.Scale(new SizeF(s, s));
+        return control;
+    }
+
+    // =====================================================================
+    //  Shell
+    // =====================================================================
+
+    Control BuildSidebar()
+    {
+        var logo = new Panel { Dock = DockStyle.Top, Height = 64, BackColor = Theme.Sidebar };
+        logo.Paint += (_, e) =>
+        {
+            var g = e.Graphics;
+            Theme.PrepareGraphics(g);
+            var badge = new Rectangle(4, 8, 38, 38);
+            Theme.FillRound(g, Theme.Accent, badge, 10);
+            Theme.DrawGlyph(g, Theme.Glyphs.Scan, 14f, Color.White, badge);
+            using var f = Theme.Display(17f);
+            TextRenderer.DrawText(g, "ScanIt", f, new Rectangle(52, 4, 160, 46), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         };
 
-        left.Controls.Add(Caption("Scanner"));
-        left.Controls.Add(cboDevice);
-        left.Controls.Add(btnRefresh);
-        left.Controls.Add(Caption("Source"));
-        left.Controls.Add(cboSource);
-        left.Controls.Add(Caption("Color"));
-        left.Controls.Add(cboColor);
-        left.Controls.Add(Caption("Resolution (DPI)"));
-        left.Controls.Add(cboDpi);
-        left.Controls.Add(Caption("Paper size"));
-        left.Controls.Add(cboPaper);
-        left.Controls.Add(Row(btnScan, btnCancelScan));
-        left.Controls.Add(Caption("Scanned pages"));
-        left.Controls.Add(lstPages);
-        left.Controls.Add(Row(btnRemovePage, btnClearPages));
-        left.Controls.Add(btnSave);
-        left.Controls.Add(lblScan);
-
-        tabScan.Controls.Add(preview);
-        tabScan.Controls.Add(left);
-
-        btnRefresh.Click += async (_, _) => await RefreshDevicesAsync();
-        cboDevice.SelectedIndexChanged += (_, _) => OnDeviceChanged();
-        btnScan.Click += async (_, _) => await ScanAsync();
-        btnCancelScan.Click += (_, _) => { scanCts?.Cancel(); lblScan.Text = "Cancelling after the current page…"; };
-        lstPages.SelectedIndexChanged += (_, _) => ShowPreview();
-        btnRemovePage.Click += (_, _) => RemoveSelectedPage();
-        btnClearPages.Click += (_, _) => ClearPages();
-        btnSave.Click += (_, _) => SavePages();
-    }
-
-    static Label Caption(string text) => new() { Text = text, AutoSize = true, Margin = new Padding(0, 10, 0, 2), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
-    static Control Spacer() => new Panel { Width = 16, Height = 1 };
-
-    static FlowLayoutPanel Row(params Control[] controls)
-    {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 8, 0, 0) };
-        row.Controls.AddRange(controls);
-        return row;
-    }
-
-    // =====================================================================
-    //  Find printers
-    // =====================================================================
-
-    async Task DiscoverAsync()
-    {
-        discoverCts = new CancellationTokenSource();
-        discovering = true;
-        SetDiscovering(true);
-        lvPrinters.Items.Clear();
-        printers.Clear();
-
-        var progress = new Progress<NetworkScanner.ScanProgress>(p =>
+        var nav = new FlowLayoutPanel
         {
-            if (p.Found != null) AddPrinter(p.Found);
-            if (!discovering) return;
-            discoverProgress.Maximum = Math.Max(1, p.Total);
-            discoverProgress.Value = Math.Min(p.Done, discoverProgress.Maximum);
-            lblDiscover.Text = $"Checking {p.Done} of {p.Total} addresses…  found {printers.Count} printer(s)";
-        });
+            Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true,
+            BackColor = Theme.Sidebar, Padding = new Padding(0, 14, 0, 0),
+        };
+        nav.Controls.AddRange([navScan, navPrinters, navSettings]);
+        navScan.Click += (_, _) => ShowPage(pageScan);
+        navPrinters.Click += (_, _) => ShowPage(pagePrinters);
+        navSettings.Click += (_, _) => ShowPage(pageSettings);
 
+        string version = Application.ProductVersion.Split('+')[0];
+        var footer = Theme.MakeLabel($"Version {version}\nRAW · IPP · LPD · SNMP · eSCL · WIA", Theme.Small, Theme.Disabled, Theme.Sidebar, autoSize: false);
+        footer.Dock = DockStyle.Bottom;
+        footer.Height = 40;
+
+        sidebar.Controls.Add(nav);
+        sidebar.Controls.Add(logo);
+        sidebar.Controls.Add(footer);
+        return sidebar;
+    }
+
+    Control BuildStatusBar()
+    {
+        var bar = new Panel { Dock = DockStyle.Bottom, Height = 34, BackColor = Theme.Sidebar };
+        var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = Theme.Sidebar, WrapContents = false, Padding = new Padding(16, 8, 16, 0) };
+        statusGlyph.Margin = new Padding(0, 1, 8, 0);
+        statusText.Margin = new Padding(0);
+        statusText.AutoEllipsis = true;
+        flow.Controls.AddRange([statusGlyph, statusText, statusLink]);
+        statusLink.LinkClicked += (_, _) => RevealInExplorer(statusPath);
+        bar.Controls.Add(flow);
+        bar.Controls.Add(statusProgress);
+        return bar;
+    }
+
+    void ShowPage(Panel page)
+    {
+        foreach (var p in new[] { pageScan, pagePrinters, pageSettings }) p.Visible = p == page;
+        navScan.Selected = page == pageScan;
+        navPrinters.Selected = page == pagePrinters;
+        navSettings.Selected = page == pageSettings;
+    }
+
+    static Control Header(string title, string subtitle, Color back)
+    {
+        var panel = new Panel { Dock = DockStyle.Top, Height = 76, BackColor = back };
+        var t = Theme.MakeLabel(title, Theme.Title, Theme.Text, back);
+        t.Location = new Point(0, 0);
+        var s = Theme.MakeLabel(subtitle, Theme.Body, Theme.SubText, back);
+        s.Location = new Point(2, 42);
+        panel.Controls.AddRange([t, s]);
+        return panel;
+    }
+
+    static Label Caption(string text) =>
+        new()
+        {
+            Text = text.ToUpperInvariant(), Font = Theme.Caption, ForeColor = Theme.SubText, BackColor = Theme.Surface,
+            AutoSize = true, Margin = new Padding(0, 14, 0, 6), UseMnemonic = false,
+        };
+
+    static Panel Gap(int height, Color back) => new() { Dock = DockStyle.Top, Height = height, BackColor = back };
+
+    void SetStatus(string text, StatusKind kind = StatusKind.Info, string? revealPath = null)
+    {
+        statusText.Text = text;
+        (statusGlyph.Text, statusGlyph.ForeColor) = kind switch
+        {
+            StatusKind.Busy => (Theme.Glyphs.Sync, Theme.Accent),
+            StatusKind.Success => (Theme.Glyphs.Accept, Theme.Success),
+            StatusKind.Error => (Theme.Glyphs.Error, Theme.Danger),
+            _ => (Theme.Glyphs.Info, Theme.SubText),
+        };
+        statusText.ForeColor = kind == StatusKind.Error ? Theme.Danger : kind == StatusKind.Success ? Theme.Text : Theme.SubText;
+        statusProgress.Indeterminate = kind == StatusKind.Busy;
+        statusPath = revealPath;
+        statusLink.Visible = revealPath != null;
+        statusText.MaximumSize = new Size(Math.Max(200, ClientSize.Width - 420), 0);
+    }
+
+    static void RevealInExplorer(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
         try
         {
-            var found = await NetworkScanner.ScanAsync(progress, discoverCts.Token);
-            foreach (var p in found) AddPrinter(p);
-            lblDiscover.Text = found.Count == 0
-                ? "No printers found. Make sure the printer is on and on the same network, or add it by IP."
-                : $"Done. Found {found.Count} printer(s); {found.Count(p => p.Escl != null)} support network scanning.";
+            if (File.Exists(path))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            else if (Directory.Exists(path))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
         }
-        catch (OperationCanceledException)
+        catch { }
+    }
+
+    void OpenSaveFolder()
+    {
+        try
         {
-            lblDiscover.Text = $"Stopped. Found {printers.Count} printer(s) so far.";
+            Directory.CreateDirectory(settings.SaveFolder);
+            RevealInExplorer(settings.SaveFolder);
         }
         catch (Exception ex)
         {
-            lblDiscover.Text = "Search failed.";
-            MessageBox.Show(this, ex.Message, "ScanIt", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-        finally
-        {
-            discovering = false;
-            SetDiscovering(false);
-            discoverProgress.Value = 0;
-            await RefreshDevicesAsync();
+            SetStatus("Couldn't open the folder: " + ex.Message, StatusKind.Error);
         }
     }
 
-    void SetDiscovering(bool on)
+    // =====================================================================
+    //  Scan page
+    // =====================================================================
+
+    void BuildScanPage()
     {
-        btnDiscover.Enabled = !on;
-        btnAddIp.Enabled = !on;
-        btnStopDiscover.Enabled = on;
-        UseWaitCursor = on;
+        // ---- left: settings card ----
+        var settingsCard = new Card { Dock = DockStyle.Left, Width = 340, Padding = new Padding(20, 8, 20, 20) };
+
+        var deviceRow = new TableLayoutPanel { Dock = DockStyle.Top, Height = 36, ColumnCount = 2, RowCount = 1, BackColor = Theme.Surface, Margin = new Padding(0) };
+        deviceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        deviceRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));
+        deviceRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        deviceRow.Controls.Add(cboDevice, 0, 0);
+        deviceRow.Controls.Add(btnRefresh, 1, 0);
+        btnRefresh.Dock = DockStyle.Right;
+
+        lblDeviceKind.AutoSize = false;
+        lblDeviceKind.Dock = DockStyle.Top;
+        lblDeviceKind.Height = 22;
+        lblDeviceKind.TextAlign = ContentAlignment.BottomLeft;
+
+        var autoRow = new Panel { Dock = DockStyle.Top, Height = 52, BackColor = Theme.Surface };
+        tglAutoSave.Location = new Point(0, 4);
+        var autoTitle = Theme.MakeLabel("Auto-save", Theme.Button, Theme.Text, Theme.Surface);
+        autoTitle.Location = new Point(54, 4);
+        autoTitle.Cursor = Cursors.Hand;
+        autoTitle.Click += (_, _) => ShowPage(pageSettings);
+        lblAutoSavePath.SetBounds(54, 26, 240, 20);
+        lblAutoSavePath.AutoEllipsis = true;
+        lblAutoSavePath.Cursor = Cursors.Hand;
+        lblAutoSavePath.Click += (_, _) => ShowPage(pageSettings);
+        autoRow.Controls.AddRange([tglAutoSave, autoTitle, lblAutoSavePath]);
+        autoRow.Resize += (_, _) =>
+        {
+            int x = tglAutoSave.Right + 10;
+            autoTitle.Left = x;
+            lblAutoSavePath.SetBounds(x, autoTitle.Bottom + 2, Math.Max(40, autoRow.Width - x), lblAutoSavePath.Font.Height + 4);
+        };
+
+        var bottom = new Panel { Dock = DockStyle.Bottom, Height = 46 + 16 + 52, BackColor = Theme.Surface };
+        bottom.Controls.Add(btnScan);
+        bottom.Controls.Add(Gap(16, Theme.Surface));
+        bottom.Controls.Add(autoRow);
+
+        // Dock=Top stacks bottom-up, so add in reverse visual order.
+        Control[] stack =
+        [
+            CaptionPanel("Scanner"), deviceRow, lblDeviceKind,
+            CaptionPanel("Source"), segSource,
+            CaptionPanel("Color"), segColor,
+            CaptionPanel("Resolution"), cboDpi,
+            CaptionPanel("Paper size"), cboPaper,
+        ];
+        for (int i = stack.Length - 1; i >= 0; i--) settingsCard.Controls.Add(stack[i]);
+        settingsCard.Controls.Add(bottom);
+
+        // ---- right: preview card ----
+        var previewCard = new Card { Dock = DockStyle.Fill, Padding = new Padding(16, 12, 16, 16) };
+        var previewHeader = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = Theme.Surface };
+        var previewTitle = Theme.MakeLabel("Preview", Theme.CardTitle, Theme.Text, Theme.Surface);
+        previewTitle.Location = new Point(4, 4);
+        lblPageInfo.Location = new Point(6, 28);
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false,
+            BackColor = Theme.Surface, Padding = new Padding(0, 4, 0, 0),
+        };
+        actions.Controls.AddRange([btnSaveAs.FitWidth(), btnOpenFolder.FitWidth(), btnClear.FitWidth()]);
+        previewHeader.Controls.AddRange([previewTitle, lblPageInfo, actions]);
+
+        Theme.DarkScrollbars(tray);
+        previewCard.Controls.Add(preview);
+        previewCard.Controls.Add(Gap(12, Theme.Surface));
+        previewCard.Controls.Add(previewHeader);
+        previewCard.Controls.Add(tray);
+
+        pageScan.Controls.Add(previewCard);
+        pageScan.Controls.Add(new Panel { Dock = DockStyle.Left, Width = 20, BackColor = Theme.Window });
+        pageScan.Controls.Add(settingsCard);
+        pageScan.Controls.Add(Header("Scan", "Pick a scanner, set it up, and press Scan.", Theme.Window));
+
+        // ---- events ----
+        cboPaper.SetItems(PaperSize.All);
+        segColor.SetOptions(["Color", "Grayscale"], 0);
+        segSource.SetOptions(["Flatbed"], 0);
+
+        btnRefresh.Click += async (_, _) => await RefreshDevicesAsync();
+        cboDevice.SelectedIndexChanged += (_, _) => OnDeviceChanged();
+        segSource.SelectedIndexChanged += (_, _) => { if (!updatingUi) { settings.Feeder = segSource.SelectedText == "Feeder"; settings.Save(); } };
+        segColor.SelectedIndexChanged += (_, _) => { if (!updatingUi) { settings.Grayscale = segColor.SelectedIndex == 1; settings.Save(); } };
+        cboDpi.SelectedIndexChanged += (_, _) => { if (!updatingUi && cboDpi.SelectedItem is int d) { settings.Dpi = d; settings.Save(); } };
+        cboPaper.SelectedIndexChanged += (_, _) => { if (!updatingUi && cboPaper.SelectedItem is PaperSize p) { settings.Paper = p.Name; settings.Save(); } };
+        tglAutoSave.CheckedChanged += (_, _) => SetAutoSave(tglAutoSave.Checked);
+        btnScan.Click += async (_, _) => await ScanOrCancelAsync();
+        btnSaveAs.Click += (_, _) => SaveAllAs();
+        btnOpenFolder.Click += (_, _) => OpenSaveFolder();
+        btnClear.Click += (_, _) => ClearPages();
     }
 
-    async Task AddByIpAsync()
+    static Panel CaptionPanel(string text)
     {
-        if (!IPAddress.TryParse(txtIp.Text.Trim(), out var ip))
-        {
-            MessageBox.Show(this, "Enter a valid IP address, like 192.168.1.50.", "ScanIt", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-        btnAddIp.Enabled = false;
-        lblDiscover.Text = $"Checking {ip}…";
+        var p = new Panel { Dock = DockStyle.Top, Height = 34, BackColor = Theme.Surface };
+        var l = Caption(text);
+        l.Location = new Point(0, 14);
+        p.Controls.Add(l);
+        return p;
+    }
+
+    void ApplySettingsToUi()
+    {
+        updatingUi = true;
         try
         {
-            var info = await NetworkScanner.ProbeAsync(ip, requirePrinterPort: false, CancellationToken.None);
-            if (info == null)
-            {
-                lblDiscover.Text = $"No printer or scanner answered at {ip}.";
-                return;
-            }
-            printers.RemoveAll(p => p.Ip.Equals(ip));
-            foreach (ListViewItem it in lvPrinters.Items)
-                if (((PrinterInfo)it.Tag!).Ip.Equals(ip)) { it.Remove(); break; }
-            AddPrinter(info);
-            lblDiscover.Text = info.Escl != null
-                ? $"Added {info.DisplayName}. It supports network scanning."
-                : $"Added {info.DisplayName}. It doesn't expose network scanning (eSCL/AirScan).";
-            await RefreshDevicesAsync();
+            segColor.SelectedIndex = settings.Grayscale ? 1 : 0;
+            int paperIdx = Array.FindIndex(PaperSize.All, p => p.Name == settings.Paper);
+            cboPaper.SelectedIndex = paperIdx >= 0 ? paperIdx : 0;
+            tglAutoSave.Checked = settings.AutoSave;
+            tglAutoSave2.Checked = settings.AutoSave;
+            txtFolder.Value = settings.SaveFolder;
+            segFormat.SelectedIndex = Math.Max(0, Array.IndexOf(Saver.Formats, settings.Format));
         }
         finally
         {
-            btnAddIp.Enabled = !discovering;
+            updatingUi = false;
         }
+        UpdateAutoSaveLabels();
     }
 
-    void AddPrinter(PrinterInfo p)
+    void SetAutoSave(bool on)
     {
-        if (printers.Any(x => x.Ip.Equals(p.Ip))) return;
-        printers.Add(p);
-        var item = new ListViewItem(p.Ip.ToString()) { Tag = p };
-        item.SubItems.Add(p.HostName ?? "");
-        item.SubItems.Add(p.Model ?? "(unknown)");
-        item.SubItems.Add(p.OpenPorts.Count == 0 ? "—" : string.Join(", ", p.OpenPorts.Select(PortName)));
-        item.SubItems.Add(p.Escl != null ? "Yes (eSCL)" : "No");
-        if (p.Escl != null) item.ForeColor = Color.DarkGreen;
-
-        // keep the list sorted by IP
-        int index = 0;
-        uint key = p.Ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? NetworkScanner.ToUInt(p.Ip) : uint.MaxValue;
-        while (index < lvPrinters.Items.Count)
-        {
-            var other = (PrinterInfo)lvPrinters.Items[index].Tag!;
-            uint otherKey = other.Ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? NetworkScanner.ToUInt(other.Ip) : uint.MaxValue;
-            if (otherKey > key) break;
-            index++;
-        }
-        lvPrinters.Items.Insert(index, item);
+        if (updatingUi) return;
+        settings.AutoSave = on;
+        settings.Save();
+        updatingUi = true;
+        tglAutoSave.Checked = on;
+        tglAutoSave2.Checked = on;
+        updatingUi = false;
+        UpdateAutoSaveLabels();
     }
 
-    static string PortName(int port) => port switch
+    void UpdateAutoSaveLabels()
     {
-        9100 => "RAW 9100",
-        631 => "IPP 631",
-        515 => "LPD 515",
-        _ => port.ToString(),
-    };
-
-    void UseSelectedPrinter()
-    {
-        if (lvPrinters.SelectedItems.Count != 1) return;
-        var p = (PrinterInfo)lvPrinters.SelectedItems[0].Tag!;
-        if (p.Escl == null)
-        {
-            MessageBox.Show(this,
-                $"{p.DisplayName} doesn't offer driverless network scanning (eSCL/AirScan).\n\n" +
-                "If its driver is installed in Windows, it will show in the Scanner list as [USB/Driver].",
-                "ScanIt", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            tabs.SelectedTab = tabScan;
-            return;
-        }
-        foreach (var item in cboDevice.Items)
-        {
-            if (item is EsclDevice d && d.Printer.Ip.Equals(p.Ip)) { cboDevice.SelectedItem = item; break; }
-        }
-        tabs.SelectedTab = tabScan;
+        string fmt = settings.Format.ToUpperInvariant();
+        lblAutoSavePath.Text = settings.AutoSave ? $"{fmt} → {settings.SaveFolder}" : "Off. Use \"Save as…\" to keep scans.";
+        lblAutoSavePath.ForeColor = settings.AutoSave ? Theme.SubText : Theme.Warning;
+        lblFormatHint.Text = settings.Format == "pdf"
+            ? "One PDF per scan. Pages from the feeder go into the same file."
+            : $"One {fmt} file per page.";
+        lblNamePreview.Text = "Files are named like  " + Saver.BaseName(DateTime.Now) +
+                              (settings.Format == "pdf" ? ".pdf" : $"_p1.{settings.Format}");
     }
-
-    // =====================================================================
-    //  Scan
-    // =====================================================================
 
     async Task RefreshDevicesAsync()
     {
-        var previous = (cboDevice.SelectedItem as IScanDevice)?.DisplayName;
         btnRefresh.Enabled = false;
         try
         {
@@ -307,192 +432,549 @@ public sealed class MainForm : Form
             }
             catch (Exception ex)
             {
-                lblScan.Text = "Couldn't list Windows scanners: " + ex.Message;
+                SetStatus("Couldn't list Windows scanners: " + ex.Message, StatusKind.Error);
             }
 
-            cboDevice.BeginUpdate();
-            cboDevice.Items.Clear();
-            foreach (var d in devices) cboDevice.Items.Add(d);
-            cboDevice.EndUpdate();
-
+            string? want = (cboDevice.SelectedItem as IScanDevice)?.DisplayName ?? settings.LastDevice;
+            int idx = devices.FindIndex(d => d.DisplayName == want);
+            cboDevice.SetItems(devices, idx >= 0 ? idx : 0);
             if (devices.Count == 0)
             {
-                cboSource.Items.Clear();
-                cboDpi.Items.Clear();
-                lblScan.Text = "No scanners yet. Search the network on tab 1, or plug in a scanner and click Refresh.";
-            }
-            else
-            {
-                int idx = devices.FindIndex(d => d.DisplayName == previous);
-                cboDevice.SelectedIndex = idx >= 0 ? idx : 0;
+                lblDeviceKind.Text = "Search the network on the Printers page, or plug in a scanner.";
+                segSource.SetOptions(["Flatbed"], 0);
+                cboDpi.SetItems(Array.Empty<object>());
             }
         }
         finally
         {
-            btnRefresh.Enabled = true;
+            btnRefresh.Enabled = scanCts == null;
         }
     }
 
     void OnDeviceChanged()
     {
         if (cboDevice.SelectedItem is not IScanDevice d) return;
+        updatingUi = true;
+        try
+        {
+            lblDeviceKind.Text = d.Kind == "Network" ? "Network scanner (eSCL / AirScan), no driver needed" : "Installed in Windows (WIA driver)";
 
-        cboSource.Items.Clear();
-        if (d.HasFlatbed) cboSource.Items.Add("Flatbed (glass)");
-        if (d.HasFeeder) cboSource.Items.Add("Document feeder (ADF)");
-        cboSource.SelectedIndex = 0;
+            var sources = new List<string>();
+            if (d.HasFlatbed) sources.Add("Flatbed");
+            if (d.HasFeeder) sources.Add("Feeder");
+            int srcIdx = settings.Feeder ? sources.IndexOf("Feeder") : 0;
+            segSource.SetOptions(sources.ToArray(), Math.Max(0, srcIdx));
 
-        int previousDpi = cboDpi.SelectedItem is int x ? x : 300;
-        cboDpi.Items.Clear();
-        foreach (var r in d.Resolutions) cboDpi.Items.Add(r);
-        var best = d.Resolutions.OrderBy(r => Math.Abs(r - previousDpi)).First();
-        cboDpi.SelectedItem = best;
-        lblScan.Text = "Ready.";
+            var res = d.Resolutions.Where(r => r <= EsclClient.MaxDpi).ToList();
+            if (res.Count == 0) res = EsclClient.StandardResolutions.ToList();
+            int best = res.OrderBy(r => Math.Abs(r - settings.Dpi)).ThenByDescending(r => r).First();
+            cboDpi.SetItems(res.Cast<object>(), res.IndexOf(best));
+        }
+        finally
+        {
+            updatingUi = false;
+        }
+        settings.LastDevice = d.DisplayName;
+        settings.Save();
     }
 
-    async Task ScanAsync()
+    async Task ScanOrCancelAsync()
     {
+        if (scanCts != null)
+        {
+            scanCts.Cancel();
+            SetStatus("Cancelling after the current page…", StatusKind.Busy);
+            return;
+        }
         if (cboDevice.SelectedItem is not IScanDevice device)
         {
-            MessageBox.Show(this, "Pick a scanner first. Search the network on tab 1, or click Refresh scanners.",
-                "ScanIt", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            SetStatus("Pick a scanner first. Search the network on the Printers page, or click refresh.", StatusKind.Error);
             return;
         }
 
         var options = new ScanOptions(
-            Source: (cboSource.SelectedItem as string)?.StartsWith("Document") == true ? ScanSource.Feeder : ScanSource.Flatbed,
-            Color: cboColor.SelectedIndex == 0,
+            Source: segSource.SelectedText == "Feeder" ? ScanSource.Feeder : ScanSource.Flatbed,
+            Color: segColor.SelectedIndex == 0,
             Dpi: cboDpi.SelectedItem is int dpi ? dpi : 300,
-            Paper: (PaperSize)cboPaper.SelectedItem!);
+            Paper: cboPaper.SelectedItem as PaperSize ?? PaperSize.All[0]);
 
         scanCts = new CancellationTokenSource();
         SetScanning(true);
-        var progress = new Progress<string>(s => lblScan.Text = s);
+        var progress = new Progress<string>(s => SetStatus(s, StatusKind.Busy));
         try
         {
+            SetStatus($"Scanning at {options.Dpi} dpi…", StatusKind.Busy);
             var newPages = await device.ScanAsync(options, progress, scanCts.Token);
-            foreach (var p in newPages)
+            if (newPages.Count == 0)
             {
-                pages.Add(p);
-                lstPages.Items.Add($"Page {pages.Count}  —  {p.Width}×{p.Height} px, {p.Dpi} dpi");
+                SetStatus("The scanner didn't return any pages.", StatusKind.Error);
+                return;
             }
-            lstPages.SelectedIndex = lstPages.Items.Count - 1;
-            lblScan.Text = $"Scanned {newPages.Count} page(s). {pages.Count} page(s) ready to save.";
+
+            await AddPagesAsync(newPages);
+
+            if (settings.AutoSave)
+            {
+                SetStatus("Saving…", StatusKind.Busy);
+                string folder = settings.SaveFolder, format = settings.Format, name = Saver.BaseName(DateTime.Now);
+                try
+                {
+                    var saved = await Task.Run(() => Saver.SaveToFolder(newPages, folder, format, name));
+                    SetStatus(saved.Count == 1
+                            ? $"Saved {Path.GetFileName(saved[0])}  ({newPages.Count} page{(newPages.Count == 1 ? "" : "s")})"
+                            : $"Saved {saved.Count} files to {folder}",
+                        StatusKind.Success, saved[0]);
+                }
+                catch (Exception ex)
+                {
+                    SetStatus("Scanned, but auto-save failed: " + ex.Message, StatusKind.Error);
+                }
+            }
+            else
+            {
+                SetStatus($"Scanned {newPages.Count} page(s). Auto-save is off, so use \"Save as…\" to keep them.");
+            }
         }
         catch (OperationCanceledException)
         {
-            lblScan.Text = "Scan cancelled.";
+            SetStatus("Scan cancelled.");
         }
         catch (Exception ex)
         {
-            lblScan.Text = "Scan failed.";
-            MessageBox.Show(this, ex.Message, "Scan failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            SetStatus(ex.Message, StatusKind.Error);
         }
         finally
         {
+            scanCts.Dispose();
+            scanCts = null;
             SetScanning(false);
         }
     }
 
     void SetScanning(bool on)
     {
-        btnScan.Enabled = !on;
-        btnCancelScan.Enabled = on;
-        cboDevice.Enabled = cboSource.Enabled = cboColor.Enabled = cboDpi.Enabled = cboPaper.Enabled = btnRefresh.Enabled = !on;
-        UseWaitCursor = on;
-        UpdatePageButtons();
-        if (on) btnSave.Enabled = btnRemovePage.Enabled = btnClearPages.Enabled = false;
+        btnScan.Text = on ? "Cancel" : "Scan";
+        btnScan.Glyph = on ? Theme.Glyphs.Cancel : Theme.Glyphs.Scan;
+        btnScan.Kind = on ? ButtonKind.Danger : ButtonKind.Primary;
+        cboDevice.Enabled = segSource.Enabled = segColor.Enabled = cboDpi.Enabled = cboPaper.Enabled = btnRefresh.Enabled = !on;
+        UpdatePageUi();
     }
 
-    void ShowPreview()
+    async Task AddPagesAsync(List<PageImage> newPages)
     {
-        var old = preview.Image;
-        preview.Image = lstPages.SelectedIndex >= 0 ? ImageUtil.CreatePreview(pages[lstPages.SelectedIndex], 1600) : null;
-        old?.Dispose();
-        UpdatePageButtons();
+        var thumbs = await Task.Run(() => newPages.Select(p => ImageUtil.CreatePreview(p, 240)).ToList());
+        tray.SuspendLayout();
+        for (int i = 0; i < newPages.Count; i++)
+        {
+            pages.Add(newPages[i]);
+            var tile = Scaled(new ThumbTile(thumbs[i], pages.Count));
+            tile.TileClicked += (s, _) => SelectPage(tiles.IndexOf((ThumbTile)s!));
+            tile.DeleteClicked += (s, _) => RemovePage(tiles.IndexOf((ThumbTile)s!));
+            tiles.Add(tile);
+            tray.Controls.Add(tile);
+        }
+        tray.ResumeLayout();
+        SelectPage(pages.Count - 1);
+        tray.ScrollControlIntoView(tiles[^1]);
     }
 
-    void RemoveSelectedPage()
+    async void SelectPage(int index)
     {
-        int i = lstPages.SelectedIndex;
-        if (i < 0) return;
-        pages.RemoveAt(i);
-        RebuildPageList(Math.Min(i, pages.Count - 1));
+        if (index < 0 || index >= pages.Count)
+        {
+            selectedPage = -1;
+            var old = preview.Image;
+            preview.Image = null;
+            old?.Dispose();
+            UpdatePageUi();
+            return;
+        }
+
+        selectedPage = index;
+        for (int i = 0; i < tiles.Count; i++) tiles[i].Selected = i == index;
+        UpdatePageUi();
+
+        int version = ++previewVersion;
+        var page = pages[index];
+        int maxSide = Math.Max(800, Math.Max(preview.Width, preview.Height) * 2);
+        try
+        {
+            var bmp = await Task.Run(() => ImageUtil.CreatePreview(page, maxSide));
+            if (version != previewVersion) { bmp.Dispose(); return; }
+            var old = preview.Image;
+            preview.Image = bmp;
+            old?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            SetStatus("Couldn't show the page: " + ex.Message, StatusKind.Error);
+        }
+    }
+
+    void RemovePage(int index)
+    {
+        if (index < 0 || index >= pages.Count || scanCts != null) return;
+        pages.RemoveAt(index);
+        var tile = tiles[index];
+        tiles.RemoveAt(index);
+        tray.Controls.Remove(tile);
+        tile.Dispose();
+        for (int i = 0; i < tiles.Count; i++) tiles[i].PageNumber = i + 1;
+        tray.Invalidate(true);
+        SelectPage(Math.Min(index, pages.Count - 1));
     }
 
     void ClearPages()
     {
-        if (pages.Count == 0) return;
-        if (MessageBox.Show(this, $"Remove all {pages.Count} scanned page(s)?", "ScanIt",
+        if (pages.Count == 0 || scanCts != null) return;
+        string note = settings.AutoSave ? "\n\nFiles that were already auto-saved are kept." : "";
+        if (MessageBox.Show(this, $"Remove all {pages.Count} page(s) from the preview?{note}", "ScanIt",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         pages.Clear();
-        RebuildPageList(-1);
+        tray.Controls.Clear();
+        foreach (var t in tiles) t.Dispose();
+        tiles.Clear();
+        SelectPage(-1);
+        SetStatus("Preview cleared.");
     }
 
-    void RebuildPageList(int select)
+    void UpdatePageUi()
     {
-        lstPages.Items.Clear();
-        for (int i = 0; i < pages.Count; i++)
-            lstPages.Items.Add($"Page {i + 1}  —  {pages[i].Width}×{pages[i].Height} px, {pages[i].Dpi} dpi");
-        lstPages.SelectedIndex = select;
-        if (select < 0) ShowPreview();
+        bool busy = scanCts != null;
+        lblPageInfo.Text = pages.Count == 0 ? "No pages yet"
+            : selectedPage >= 0
+                ? $"Page {selectedPage + 1} of {pages.Count}  ·  {pages[selectedPage].Width}×{pages[selectedPage].Height} px  ·  {pages[selectedPage].Dpi} dpi"
+                : $"{pages.Count} page(s)";
+        btnSaveAs.Enabled = pages.Count > 0 && !busy;
+        btnClear.Enabled = pages.Count > 0 && !busy;
+        tray.Visible = pages.Count > 0;
     }
 
-    void UpdatePageButtons()
-    {
-        btnSave.Enabled = pages.Count > 0;
-        btnClearPages.Enabled = pages.Count > 0;
-        btnRemovePage.Enabled = lstPages.SelectedIndex >= 0;
-    }
-
-    void SavePages()
+    void SaveAllAs()
     {
         if (pages.Count == 0) return;
         using var dlg = new SaveFileDialog
         {
             Filter = "PDF document (*.pdf)|*.pdf|JPEG image (*.jpg)|*.jpg|PNG image (*.png)|*.png",
-            FileName = $"Scan_{DateTime.Now:yyyy-MM-dd_HHmmss}",
-            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            Title = pages.Count > 1 ? $"Save {pages.Count} pages" : "Save scan",
+            FilterIndex = Math.Max(0, Array.IndexOf(Saver.Formats, settings.Format)) + 1,
+            FileName = Saver.BaseName(DateTime.Now),
+            InitialDirectory = Directory.Exists(settings.SaveFolder) ? settings.SaveFolder : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            Title = pages.Count > 1 ? $"Save all {pages.Count} pages" : "Save scan",
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
         try
         {
-            string path = dlg.FileName;
-            var saved = new List<string>();
-            switch (dlg.FilterIndex)
-            {
-                case 1:
-                    PdfWriter.Write(path, pages);
-                    saved.Add(path);
-                    break;
-                default:
-                    bool png = dlg.FilterIndex == 3;
-                    for (int i = 0; i < pages.Count; i++)
-                    {
-                        string target = pages.Count == 1 ? path
-                            : Path.Combine(Path.GetDirectoryName(path)!, $"{Path.GetFileNameWithoutExtension(path)}_{i + 1}{Path.GetExtension(path)}");
-                        if (png)
-                        {
-                            using var bmp = ImageUtil.Load(pages[i]);
-                            bmp.Save(target, ImageFormat.Png);
-                        }
-                        else
-                        {
-                            File.WriteAllBytes(target, pages[i].Jpeg);
-                        }
-                        saved.Add(target);
-                    }
-                    break;
-            }
-
-            lblScan.Text = saved.Count == 1 ? $"Saved {Path.GetFileName(saved[0])}" : $"Saved {saved.Count} files.";
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{saved[0]}\"") { UseShellExecute = true });
+            string format = Saver.Formats[Math.Clamp(dlg.FilterIndex - 1, 0, Saver.Formats.Length - 1)];
+            var saved = Saver.SaveAs(pages.ToList(), dlg.FileName, format, unique: false);
+            SetStatus(saved.Count == 1 ? $"Saved {Path.GetFileName(saved[0])}" : $"Saved {saved.Count} files", StatusKind.Success, saved[0]);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, "Couldn't save", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            SetStatus("Couldn't save: " + ex.Message, StatusKind.Error);
         }
+    }
+
+    // =====================================================================
+    //  Printers page
+    // =====================================================================
+
+    void BuildPrintersPage()
+    {
+        var toolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top, Height = 44, BackColor = Theme.Window, WrapContents = false, Padding = new Padding(0),
+        };
+        txtIp.Box.PlaceholderText = "Add by IP, e.g. 192.168.1.50";
+        toolbar.Controls.AddRange([btnDiscover.FitWidth(170), txtIp, btnAddIp.FitWidth()]);
+
+        lblDiscover.Dock = DockStyle.Top;
+        lblDiscover.Height = 34;
+        lblDiscover.TextAlign = ContentAlignment.MiddleLeft;
+
+        lblNoPrinters.Dock = DockStyle.Fill;
+        lblNoPrinters.TextAlign = ContentAlignment.MiddleCenter;
+
+        Theme.DarkScrollbars(printerList);
+        printerList.Resize += (_, _) => FitPrinterCards();
+        printerList.ControlAdded += (_, _) => FitPrinterCards();
+
+        pagePrinters.Controls.Add(printerList);
+        pagePrinters.Controls.Add(lblNoPrinters);
+        pagePrinters.Controls.Add(Gap(6, Theme.Window));
+        pagePrinters.Controls.Add(lblDiscover);
+        pagePrinters.Controls.Add(discoverProgress);
+        pagePrinters.Controls.Add(Gap(10, Theme.Window));
+        pagePrinters.Controls.Add(toolbar);
+        pagePrinters.Controls.Add(Header("Printers", "Printers and scanners on your network.", Theme.Window));
+        UpdatePrinterEmptyState();
+
+        btnDiscover.Click += async (_, _) => await DiscoverOrStopAsync();
+        btnAddIp.Click += async (_, _) => await AddByIpAsync();
+        txtIp.Box.KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            await AddByIpAsync();
+        };
+    }
+
+    void FitPrinterCards()
+    {
+        int w = printerList.ClientSize.Width - printerList.Padding.Horizontal - 2;
+        foreach (Control c in printerList.Controls) c.Width = Math.Max(300, w);
+    }
+
+    void UpdatePrinterEmptyState()
+    {
+        bool empty = printers.Count == 0;
+        lblNoPrinters.Visible = empty;
+        printerList.Visible = !empty;
+    }
+
+    async Task DiscoverOrStopAsync()
+    {
+        if (discoverCts != null)
+        {
+            discoverCts.Cancel();
+            return;
+        }
+
+        discoverCts = new CancellationTokenSource();
+        btnDiscover.Text = "Stop";
+        btnDiscover.Glyph = Theme.Glyphs.Stop;
+        btnDiscover.Kind = ButtonKind.Danger;
+        btnAddIp.Enabled = false;
+        discoverProgress.Visible = true;
+        discoverProgress.Value = 0;
+        SetStatus("Searching the network…", StatusKind.Busy);
+
+        bool running = true;
+        var progress = new Progress<NetworkScanner.ScanProgress>(p =>
+        {
+            if (p.Found != null) AddPrinter(p.Found);
+            if (!running) return;
+            discoverProgress.Value = p.Total == 0 ? 0 : (double)p.Done / p.Total;
+            lblDiscover.Text = $"Checking {p.Done} of {p.Total} addresses…   {printers.Count} printer(s) found";
+        });
+
+        try
+        {
+            var found = await NetworkScanner.ScanAsync(progress, discoverCts.Token);
+            foreach (var p in found) AddPrinter(p);
+            int scanners = found.Count(p => p.Escl != null);
+            lblDiscover.Text = found.Count == 0
+                ? "No printers found. Check that the printer is on the same network, or add it by IP."
+                : $"Found {found.Count} printer(s). {scanners} can scan over the network.";
+            SetStatus(lblDiscover.Text, found.Count == 0 ? StatusKind.Info : StatusKind.Success);
+        }
+        catch (OperationCanceledException)
+        {
+            lblDiscover.Text = $"Search stopped. {printers.Count} printer(s) found so far.";
+            SetStatus(lblDiscover.Text);
+        }
+        catch (Exception ex)
+        {
+            lblDiscover.Text = ex.Message;
+            SetStatus(ex.Message, StatusKind.Error);
+        }
+        finally
+        {
+            running = false;
+            discoverCts.Dispose();
+            discoverCts = null;
+            btnDiscover.Text = "Search network";
+            btnDiscover.Glyph = Theme.Glyphs.Search;
+            btnDiscover.Kind = ButtonKind.Primary;
+            btnAddIp.Enabled = true;
+            discoverProgress.Visible = false;
+            RememberPrinters();
+            await RefreshDevicesAsync();
+        }
+    }
+
+    async Task AddByIpAsync()
+    {
+        if (!IPAddress.TryParse(txtIp.Value.Trim(), out var ip))
+        {
+            SetStatus("Enter a valid IP address, like 192.168.1.50.", StatusKind.Error);
+            return;
+        }
+        btnAddIp.Enabled = false;
+        SetStatus($"Checking {ip}…", StatusKind.Busy);
+        try
+        {
+            var info = await NetworkScanner.ProbeAsync(ip, requirePrinterPort: false, CancellationToken.None);
+            if (info == null)
+            {
+                SetStatus($"No printer or scanner answered at {ip}.", StatusKind.Error);
+                return;
+            }
+            RemovePrinter(ip);
+            AddPrinter(info);
+            txtIp.Value = "";
+            RememberPrinters();
+            await RefreshDevicesAsync();
+            SetStatus(info.Escl != null
+                ? $"Added {info.DisplayName}. It can scan over the network."
+                : $"Added {info.DisplayName}. It doesn't support network scanning (eSCL/AirScan).",
+                info.Escl != null ? StatusKind.Success : StatusKind.Info);
+        }
+        finally
+        {
+            btnAddIp.Enabled = discoverCts == null;
+        }
+    }
+
+    void AddPrinter(PrinterInfo p)
+    {
+        if (printers.Any(x => x.Ip.Equals(p.Ip))) return;
+        printers.Add(p);
+        printers.Sort((a, b) => Key(a).CompareTo(Key(b)));
+
+        var card = Scaled(new PrinterCard(p));
+        card.ScanClicked += (_, _) => UsePrinter(p);
+        printerList.Controls.Add(card);
+        printerList.Controls.SetChildIndex(card, printers.IndexOf(p));
+        UpdatePrinterEmptyState();
+        FitPrinterCards();
+
+        static uint Key(PrinterInfo x) =>
+            x.Ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? NetworkScanner.ToUInt(x.Ip) : uint.MaxValue;
+    }
+
+    void RemovePrinter(IPAddress ip)
+    {
+        printers.RemoveAll(p => p.Ip.Equals(ip));
+        foreach (var card in printerList.Controls.OfType<PrinterCard>().Where(c => c.Printer.Ip.Equals(ip)).ToList())
+        {
+            printerList.Controls.Remove(card);
+            card.Dispose();
+        }
+        UpdatePrinterEmptyState();
+    }
+
+    void UsePrinter(PrinterInfo p)
+    {
+        int idx = -1;
+        for (int i = 0; i < cboDevice.Items.Count; i++)
+            if (cboDevice.Items[i] is EsclDevice d && d.Printer.Ip.Equals(p.Ip)) { idx = i; break; }
+        if (idx >= 0) cboDevice.SelectedIndex = idx;
+        ShowPage(pageScan);
+    }
+
+    void RememberPrinters()
+    {
+        var ips = printers.Where(p => p.Escl != null).Select(p => p.Ip.ToString());
+        settings.KnownPrinters = settings.KnownPrinters.Concat(ips).Distinct().TakeLast(20).ToList();
+        settings.Save();
+    }
+
+    async Task ReconnectSavedPrintersAsync()
+    {
+        var ips = settings.KnownPrinters
+            .Select(s => IPAddress.TryParse(s, out var ip) ? ip : null)
+            .OfType<IPAddress>()
+            .ToList();
+        if (ips.Count == 0)
+        {
+            SetStatus("Ready. Search the network on the Printers page to find scanners.");
+            return;
+        }
+
+        SetStatus($"Reconnecting to {ips.Count} saved scanner(s)…", StatusKind.Busy);
+        var results = await Task.WhenAll(ips.Select(ip => NetworkScanner.ProbeAsync(ip, requirePrinterPort: false, CancellationToken.None)));
+        var online = results.OfType<PrinterInfo>().ToList();
+        foreach (var p in online) AddPrinter(p);
+        SetStatus(online.Count == 0
+            ? "Ready. Saved scanners are offline. Search the network to find them again."
+            : $"Ready. {online.Count} saved scanner(s) online.",
+            online.Count == 0 ? StatusKind.Info : StatusKind.Success);
+    }
+
+    // =====================================================================
+    //  Settings page
+    // =====================================================================
+
+    void BuildSettingsPage()
+    {
+        var card = new Card { Dock = DockStyle.Top, Height = 330, Padding = new Padding(24, 18, 24, 18) };
+
+        var title = Theme.MakeLabel("Auto-save", Theme.CardTitle, Theme.Text, Theme.Surface);
+        title.Location = new Point(24, 20);
+        var desc = Theme.MakeLabel("Save every scan automatically, as soon as it finishes.", Theme.Body, Theme.SubText, Theme.Surface);
+        desc.Location = new Point(24, 46);
+
+        var folderCaption = Caption("Save to");
+        folderCaption.Location = new Point(24, 92);
+        var folderRow = new TableLayoutPanel { ColumnCount = 3, RowCount = 1, BackColor = Theme.Surface, Height = 36, Margin = new Padding(0) };
+        folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        folderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        folderRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        folderRow.Controls.Add(txtFolder, 0, 0);
+        folderRow.Controls.Add(btnBrowse.FitWidth(), 1, 0);
+        folderRow.Controls.Add(btnOpenFolder2.FitWidth(), 2, 0);
+        folderRow.SetBounds(24, 116, 600, 36);
+        txtFolder.Box.ReadOnly = true;
+        txtFolder.Box.BackColor = Theme.Input;
+
+        var formatCaption = Caption("File format");
+        formatCaption.Location = new Point(24, 170);
+        segFormat.SetOptions(["PDF", "JPG", "PNG"], 0);
+        segFormat.Location = new Point(24, 194);
+        lblFormatHint.Location = new Point(24, 238);
+        lblNamePreview.Location = new Point(24, 262);
+
+        card.Controls.AddRange([title, desc, tglAutoSave2, folderCaption, folderRow, formatCaption, segFormat, lblFormatHint, lblNamePreview]);
+        card.Resize += (_, _) =>
+        {
+            tglAutoSave2.Location = new Point(card.Width - 24 - tglAutoSave2.Width, 30);
+            folderRow.Width = Math.Max(300, card.Width - 48);
+        };
+
+        var about = new Card { Dock = DockStyle.Top, Height = 120, Padding = new Padding(24, 18, 24, 18) };
+        var aboutTitle = Theme.MakeLabel("About ScanIt", Theme.CardTitle, Theme.Text, Theme.Surface);
+        aboutTitle.Location = new Point(24, 20);
+        var aboutText = Theme.MakeLabel(
+            "Finds printers through RAW 9100, IPP 631, LPD 515, SNMP and reverse DNS.\n" +
+            "Scans over the network with eSCL / AirScan (no driver) or through Windows WIA drivers, up to 1200 dpi.\n" +
+            "Settings are stored in %AppData%\\ScanIt.",
+            Theme.Body, Theme.SubText, Theme.Surface);
+        aboutText.Location = new Point(24, 48);
+        about.Controls.AddRange([aboutTitle, aboutText]);
+
+        pageSettings.Controls.Add(about);
+        pageSettings.Controls.Add(Gap(16, Theme.Window));
+        pageSettings.Controls.Add(card);
+        pageSettings.Controls.Add(Header("Settings", "Choose where and how your scans are saved.", Theme.Window));
+
+        tglAutoSave2.CheckedChanged += (_, _) => SetAutoSave(tglAutoSave2.Checked);
+        segFormat.SelectedIndexChanged += (_, _) =>
+        {
+            if (updatingUi) return;
+            settings.Format = Saver.Formats[segFormat.SelectedIndex];
+            settings.Save();
+            UpdateAutoSaveLabels();
+        };
+        btnBrowse.Click += (_, _) => BrowseFolder();
+        btnOpenFolder2.Click += (_, _) => OpenSaveFolder();
+    }
+
+    void BrowseFolder()
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Choose where ScanIt saves your scans",
+            UseDescriptionForTitle = true,
+            SelectedPath = Directory.Exists(settings.SaveFolder) ? settings.SaveFolder : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            ShowNewFolderButton = true,
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        settings.SaveFolder = dlg.SelectedPath;
+        settings.Save();
+        txtFolder.Value = settings.SaveFolder;
+        UpdateAutoSaveLabels();
+        SetStatus("Scans will be saved to " + settings.SaveFolder, StatusKind.Success);
     }
 }
