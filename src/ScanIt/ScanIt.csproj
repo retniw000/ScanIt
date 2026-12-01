@@ -20,8 +20,11 @@
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
   </PropertyGroup>
 
-  <!-- Keep WPF namespaces out of the global usings so they don't clash with WinForms/System.Drawing -->
+  <!-- UseWPF drops System.IO and System.Net.Http from the implicit usings; add them back.
+       Keep WPF namespaces out of the global usings so they don't clash with WinForms/System.Drawing. -->
   <ItemGroup>
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
     <Using Remove="System.Windows" />
     <Using Remove="System.Windows.Controls" />
     <Using Remove="System.Windows.Data" />
